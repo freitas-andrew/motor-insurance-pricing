@@ -1,0 +1,1470 @@
+---
+title: "Motor Insurance Pricing: Predictive Modelling and Model Comparison"
+output: pdf_document
+header-includes:
+  - \usepackage{hyperref}
+  - \hypersetup{
+      colorlinks=true,
+      linkcolor=blue,
+      urlcolor=blue,
+      citecolor=blue
+    }
+urlcolor: blue
+linkcolor: blue
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  message = FALSE,
+  warning = FALSE,
+  echo = FALSE
+)
+```
+
+## Introduction
+
+Motor insurance is the most widely held form of insurance worldwide and is legally mandatory in most jurisdictions, providing financial protection to drivers and third parties, while sharing financial risk, including to those unable to pay damages themselves.
+Accurately pricing premiums is thus central for insurers, requiring the balancing of fairness and solvency, all while competing in a highly contested market.
+
+\begin{equation}
+\text{Premium} = \underbrace{\text{Expected claims cost}}_{\text{unobservable, random risk}}+\underbrace{\text{Expenses}}_{\text{fixed/variable costs}}+\text{Profit Margin}
+\tag{1}
+\label{eq:grossprem}
+\end{equation}
+<div style="text-align: right"> *Open Actuarial Textbooks (n.d.)* </div>
+\
+
+As shown in equation (\ref{eq:grossprem}), premiums are composed of predictable components (expenses and profit margins) and the unobservable, random component arising from future claims costs, which vary due to stochastic loss events and heterogeneous policyholder risk. 
+Estimating this expected claims cost (pure premium) is therefore central to our prediction question:
+
+<center>
+**"How accurately can observable policy and risk characteristics predict motor insurance claims costs, and how does model performance compare across approaches?"**
+</center>
+<br>
+Answering this question requires regression methods to estimate the conditional expectation of a policy's claims costs ($Y_i$), given observable policy/policyholder characteristics ($X_i$):
+
+\begin{equation}
+\hat{Y_i} = \hat{f}(X_i) \approx{\mathbb{E}{[Y_i|X_i]}}
+\tag{2}
+\end{equation}
+
+The accuracy of these estimates is critical: overpriced policies reduce competitiveness, while underpriced policies can encourage adverse selection, threatening the insurer's strictly regulated solvency (under Solvency II in the UK (BOE, 2024)). 
+Moreover, requires predictive models to balance accuracy with interpretability and transparency to satisfy regulatory obligations.
+
+\begin{equation}
+\text{Pure Premium} = \mathbb{E}{[\text{total claims cost}]} = \text{Frequency} \times \text{Severity}
+\tag{3}
+\label{eq:freqsev}
+\end{equation}
+<div style="text-align: right"> *Open Actuarial Textbooks (n.d.)* </div>
+\
+
+However, since claims are rare, total claims costs often exhibit high variability and skewness, making them challenging to model directly with standard regression methods. 
+By adopting the frequency-severity decomposition method (\ref{eq:freqsev}), a standard actuarial approach, we can model frequency and severity (average claims costs) separately, allowing for more stable estimates of claim size, and mitigating the impact of extreme claim amounts on predicting frequency.
+This strategy also provides deeper insight by capturing factors that drive claim likelihood and claim size individually, enabling more nuanced risk assessment and pricing, while still allowing us to estimate total claims costs.
+
+## Data and Exploratory Analysis
+
+To address this question, we will use a dataset containing real, anonymised motor insurance policies from an 'insurance company operating in Spain', provided by the University of Valencia (Lledó & Pavía, 2024). 
+The dataset contains '105,555 [observations]' and '30 variables' (Lledó & Pavía, 2024), including policy and contract details, policyholder characteristics, vehicle information, and economic indicators[^feature-note].
+Crucially, it contains the annual number of claims for each policy (`N_claims_year`), serving as our analogue for frequency. `Severity` can be easily calculated as `Cost_claims_year / N_claims_year`, but we must estimate this on the smaller subset of policies where a claim has occurred, which corresponds to [19,646](#code-nonzero-claims) observations ([18.62%](#code-nonzero-claims) of the total dataset).
+
+[^feature-note]: A full list and detailed description of all the variables included in the dataset are provided in [the appendix](#appendix-variable-descriptions), based on the documentation accompanying the original dataset from the University of Valencia (Lledó & Pavía, 2024).
+
+##### **Table 1:** Feature Engineering Summary
+|New Variable| Formula | Definition |
+|------------|--------------------|------------|
+| `Severity` | `Cost_claims_year` / `N_claims_year`, else 0 | Average cost per claim for policies with at least one claim; 0 otherwise. |
+| `Past_claims_history` | `N_claims_history` - `N_claims_year` | Total number of claims prior to the current year (so it is uncorrelated w/target)|
+| `Age` | `Date_birth` - `Date_start_contract` | Age of insured at start of contract (in years). |
+| `Driving_experience` | `Date_driving_licence` - `Date_start_contract` | No. of years since insured obtained driving license at contract start |
+| `Policy_duration` | `Date_last_renewal` - `Date_start_contract` | Policy Duration (in floating point years) at time of last renewal. |
+| `Vehicle_age` | `Year_matriculation` - `Date_start_contract` | Vehicle age at start of contract (in years). |
+| `Is_diesel` | if `Type_fuel` == "D" then 1 else 0 | =1 if the vehicle uses diesel, =0 if petrol. |
+
+Next, we will proceed with [feature engineering](#code-feature-engineering), which primarily involves constructing our `Severity` target variable, transforming date fields into numeric representations and converting categorical variables into indicators, as shown above, making sure to then drop the now-irrelevant source variables. 
+Other irrelevant variables (`ID`, `Date_next_renewal`, `Premium`, `Date_lapse`), and `R_Claims_history` — which is derived from the frequency target variable — are also dropped at this stage. We also split the dataset into two separate frequency and severity datasets (excluding the other target to avoid leakage), and further into an 80-20 train-test split for model evaluation later on.
+
+```{r feature-engineering}
+library(tidyverse)  # For data manipulation and visualisation
+library(knitr)    # For creating tables in R Markdown
+
+# Reading the CSV file
+data_csv <- read_csv2(
+  "motor_insurance_data.csv"
+)
+
+# Feature engineering: creating new variables and drop intermediates
+# Overwriting data_csv with new features
+data_csv <- data_csv |>
+  # Converting Type_risk to a factor with descriptive labels
+  # (R then automatically handles one-hot encoding when regressing)
+  mutate(Type_risk = factor(
+    Type_risk,
+    levels = c(1, 2, 3, 4),
+    labels = c("Motorbike", "Van", "PassengerCar", "Agricultural")
+  )) |>
+  # Parsing dates from DD/MM/YYYY format
+  mutate(
+    Date_start_contract = dmy(Date_start_contract),
+    Date_birth = dmy(Date_birth),
+    Date_driving_licence = dmy(Date_driving_licence),
+    Date_last_renewal = dmy(Date_last_renewal),
+    Date_next_renewal = dmy(Date_next_renewal)
+  ) |>
+  # Calculating Severity (=0 if no claim)
+  mutate(
+    Severity = if_else(N_claims_year > 0, Cost_claims_year / N_claims_year, 0)
+  ) |>
+  # Calculating Past_claims_history
+  mutate(
+    Past_claims_history = N_claims_history - N_claims_year
+  ) |>
+  # Calculating Age in years
+  mutate(
+    Age = as.integer(interval(Date_birth, Date_start_contract) / years(1))
+  ) |>
+  # Calculating Driving_experience in years
+  mutate(
+    Driving_experience = as.integer(
+      interval(Date_driving_licence, Date_start_contract) / years(1)
+    )
+  ) |>
+  # Calculating Policy_duration in years (floating point)
+  mutate(
+    Policy_duration = as.numeric(
+      interval(Date_start_contract, Date_last_renewal) / years(1)
+    )
+  ) |>
+  # Calculating Vehicle_age in years
+  mutate(
+    Vehicle_age = year(Date_start_contract) - Year_matriculation
+  ) |>
+  # Creating Is_diesel indicator: 1 if D, 0 if P
+  mutate(
+    Is_diesel = if_else(Type_fuel == "D", 1L, 0L)
+  ) |>
+  # Dropping all columns used to construct new features,
+  # Also dropping ID, Date_next_renewal, Premium, Date_lapse, R_Claims_history
+  select(-any_of(c(
+    "ID", "Date_birth", "Date_driving_licence", "Date_last_renewal",
+    "Date_next_renewal", "Year_matriculation", "Type_fuel", "Date_lapse",
+    "Date_start_contract", "Premium", "Cost_claims_year", "R_Claims_history",
+    "N_claims_history"
+  )))
+
+# Creating frequency dataset (exclude Severity)
+freq <- data_csv |>
+  select(-Severity)
+
+# Creating severity dataset (only policies with non-zero claims, keep Severity)
+sev <- data_csv |>
+  filter(N_claims_year > 0) |>
+  select(-N_claims_year)
+
+# Splitting function for train/test (80/20)
+set.seed(123)  # For reproducibility
+split_data <- function(df) {
+  n <- nrow(df)
+  train_idx <- sample(seq_len(n), size = floor(0.8 * n))
+  train <- df[train_idx, ]
+  test <- df[-train_idx, ]
+  list(train = train, test = test)
+}
+
+# Splitting frequency and severity datasets
+freq <- split_data(freq)
+sev <- split_data(sev)
+```
+
+```{r missing-val-table}
+# Calculating the percentage of missing values for each column
+missing_pct <- data_csv |>
+  summarise(across(
+    everything(),
+    ~ mean(is.na(.)) * 100
+  )) |>
+  # Converting the summary to long format for easier filtering and display
+  pivot_longer(
+    everything(),
+    names_to = "Column",
+    values_to = "MissingPercent"
+  ) |>
+  # Keep only columns with non-zero missing values
+  filter(MissingPercent > 0) |>
+  # Sort columns by missing percentage, descending
+  arrange(desc(MissingPercent))
+
+# Displaying the missing value summary as a compact table in the report
+kable(
+  missing_pct,
+  digits = 2,
+  col.names = c("Column", "% Missing"),
+  caption = paste0(
+    "[Columns with Non-Zero Missing Values](#code-missing-val-table)",
+    "\n*(click for code)*"
+  )
+)
+```
+
+Above, we see that missingness is limited across the dataset (maximum <10%, for only two variables), and can thus be [handled with imputation](#code-imputation) without risk of bias (imputed using the training-set to avoid leakage).
+
+```{r imputation, result='hide'}
+# Imputing missing values for Length and Is_diesel using training set means
+
+## Frequency dataset
+# Calculating means from training set only (to avoid data leakage),
+# Ignoring Missing values
+freq_length_mean <- mean(freq$train$Length, na.rm = TRUE)
+freq_is_diesel_mean <- mean(freq$train$Is_diesel, na.rm = TRUE)
+
+# Imputing missing Length in both train and test using training me
+freq$train$Length[is.na(freq$train$Length)] <- freq_length_mean
+freq$test$Length[is.na(freq$test$Length)] <- freq_length_mean
+
+# Imputing missing Is_diesel in both train and test using training mean
+freq$train$Is_diesel[is.na(freq$train$Is_diesel)] <- freq_is_diesel_mean
+freq$test$Is_diesel[is.na(freq$test$Is_diesel)] <- freq_is_diesel_mean
+
+## Severity dataset
+# Calculating means from training set only
+sev_length_mean <- mean(sev$train$Length, na.rm = TRUE)
+sev_is_diesel_mean <- mean(sev$train$Is_diesel, na.rm = TRUE)
+
+# Imputing missing Length in both train and test using training mean
+sev$train$Length[is.na(sev$train$Length)] <- sev_length_mean
+sev$test$Length[is.na(sev$test$Length)] <- sev_length_mean
+
+# Imputing missing Is_diesel in both train and test using training mean
+sev$train$Is_diesel[is.na(sev$train$Is_diesel)] <- sev_is_diesel_mean
+sev$test$Is_diesel[is.na(sev$test$Is_diesel)] <- sev_is_diesel_mean
+```
+
+```{r histograms}
+library(gridExtra)    # For arranging plots
+
+# Plotting histogram for frequency (number of claims per policy)
+p_freq <- ggplot(freq$train, aes(x = N_claims_year)) +
+  geom_histogram(bins = 30, fill = "darkorange", color = "white") +
+  labs(
+    title = "Frequency: Number of Claims per Policy",
+    x = "Number of Claims (Frequency)",
+    y = "Count"
+  ) +
+  theme_minimal()
+
+# Plotting histogram for severity (average cost per claim)
+p_sev <- ggplot(sev$train, aes(x = Severity)) +
+  geom_histogram(bins = 30, fill = "steelblue", color = "white") +
+  labs(
+    title = "Severity: Average Cost per Claim",
+    x = "Severity",
+    y = "Count"
+  ) +
+  theme_minimal()
+
+# Plotting histogram for log-transformed severity
+p_sev_log <- ggplot(sev$train, aes(x = log(Severity))) +
+  geom_histogram(bins = 30, fill = "steelblue", color = "white") +
+  labs(
+    title = "Log(Severity)",
+    x = "log(Severity)",
+    y = "Count"
+  ) +
+  theme_minimal() +
+  theme(plot.title = element_text(hjust = 0.5))
+
+# Arranging plots: frequency on top, severity and log-severity below
+gridExtra::grid.arrange(
+  p_freq,
+  arrangeGrob(p_sev, p_sev_log, ncol = 2),
+  nrow = 2,
+  heights = c(1, 1)
+)
+```
+
+
+Claim frequency is a form of count data, and therefore has several properties that make ordinary linear regression inappropriate. 
+First, linear regression treats the outcome as continuous and unbounded, and can thus produce negative/fractional predictions, which are nonsensical in the context of counts.
+Second, count data is generally extremely right-skewed, leading to non-normal residuals under linear regression.
+Third, the variance of claim counts increases with the mean, as higher-risk policies exhibit greater variability, violating the OLS heteroskedasticity assumption.
+
+\begin{equation}
+\log(E[\text{Count}]) = \beta_0 + \beta_1 X_1 + \beta_2 X_2 + ... + \beta_p X_p
+\tag{4}
+\label{eq:poissonlink}
+\end{equation}
+<div style="text-align: right"> *(Chugani, 2024)* </div>
+\
+
+Poisson regression addresses these issues by using the GLM framework to assume an underlying Poisson distribution for our frequency target, a distribution that is defined on non-negative integers, and naturally produces right-skewed outcomes. Linking the linear predictors to our Poisson mean requires a log-link function (\ref{eq:poissonlink}), to ensure all predicted values are positive, meaning our predictors will have a multiplicative effect on $\mathbb{E}[\text{Frequency}]$.
+Importantly, it also relaxes the homoskedasticity of errors assumption by instead assuming $\mathbb{E}(X)=Var(X)$, allowing the variance to increase with the mean.
+
+The severity distribution is also extremely right-skewed, with a few very large claims that can dominate regression estimates, produce heteroskedastic errors, and violate normality assumptions, leading to unstable inferences. Log-transforming severity (feasible because severity is continuous and positive) compresses extreme values and reduces skewness, stabilising variance and pulling the distribution closer to a  normal distribution (as seen above), improving the accuracy and the appropriateness of regression assumptions.
+
+```{r corrhmap}
+# Selecting numeric columns only
+numeric_data <- data_csv |> dplyr::select(where(is.numeric))
+
+# Computing correlation matrix (pairwise complete obs handles missing values)
+cor_matrix <- cor(numeric_data, use = "pairwise.complete.obs")
+vars <- colnames(cor_matrix)
+
+# Converting matrix to long format for plotting
+cor_df <- as.data.frame(as.table(cor_matrix))
+colnames(cor_df) <- c("Var1", "Var2", "Correlation")
+
+# Keeping only lower triangle (no diagonal)
+cor_df <- cor_df |> dplyr::mutate(
+  Var1 = factor(Var1, levels = vars),
+  Var2 = factor(Var2, levels = vars)
+) |>
+  dplyr::filter(as.numeric(Var1) > as.numeric(Var2))
+
+# Plotting heatmap of correlations
+ggplot(cor_df, aes(x = Var1, y = Var2, fill = Correlation)) +
+  geom_tile(color = "grey80") +
+  # Color scale: red (neg), white (zero), blue (pos)
+  scale_fill_gradientn(
+    colours = c("darkred", "coral", "white", "skyblue", "navy"),
+    values = scales::rescale(c(-1, -0.5, 0, 0.5, 1)),
+    limits = c(-1, 1),
+    name = "Correlation"
+  ) +
+  # Annotate strong correlations (|corr| >= 0.5)
+  geom_text(
+    aes(label = ifelse(abs(Correlation) >= 0.5,
+                       sprintf("%.2f", Correlation), "")),
+    size = 2.5, color = "black"
+  ) +
+  labs(
+    title = "Correlation Heatmap (|corr| > 0.5 labeled)",
+    x = "Variable 1", y = "Variable 2"
+  ) +
+  theme_minimal() +
+  # Rotating x-axis labels for legibility
+  theme(
+    axis.text.x = element_text(angle = 35, hjust = 1)
+  )
+
+# Showing table of strong correlations (|corr| > 0.5)
+strong_corr <- cor_df |> dplyr::filter(abs(Correlation) > 0.5) |>
+  dplyr::arrange(desc(abs(Correlation)))
+if (nrow(strong_corr) > 0) {
+  knitr::kable(
+    strong_corr,
+    digits = 2,
+    col.names = c("Variable 1", "Variable 2", "Correlation"),
+    caption = "[Correlations with |value| > 0.5](#code-corrhmap){#corrtable}"
+  )
+} else {
+  cat("No correlations with absolute value greater than 0.5 found.")
+}
+```
+
+A [correlation analysis](#code-corrhmap) was conducted and revealed that, as a whole, there were few strong correlations (and thus limited evidence of multicolinearity) among most of the predictors; however, a [few pairs exhibited correlations above |0.5|](#corrtable) and were flagged accordingly. Since most of the flagged variables capture essentially the same underlying information, only the most [directly relevant variable was retained](#code-rmv-colinear-vars), reducing multicolinearity and improving model stability. 
+
+`Power` was selected over `Cylinder_capacity` and `Weight` as a more direct proxy for vehicle performance and accident risk; `Age` was retained over `Driving_experience` as it indirectly captures driving experience while also capturing non-linear risk effects (i.e., higher accident risk for older drivers); `Policies_in_force` was preferred to `Max_policies` as it better reflects current exposure; and `Seniority` was chosen over `Policy_duration` as a more meaningful indicator of the insurer–policyholder relationship. `N_doors` and `Length` were also removed due to weak relevance to claims risk and high correlation with vehicle type.
+
+Among the categorical variables not included in the heatmap, only `Type_risk` stands out as potentially problematic, as it likely exhibits high colinearity with several predictors (i.e., `Power`, `Second_driver`). Nonetheless, these variables were retained because they capture distinct risk characteristics, and any residual colinearity is unlikely to meaningfully affect model validity—even if it did, it would simply mean that we would favour dimensionality-reduction methods.
+
+
+```{r rmv-colinear-vars}
+# Variables to remove
+remove_vars <- c(
+  "Cylinder_capacity",
+  "Driving_experience",
+  "Max_policies",
+  "Policy_duration",
+  "N_doors",
+  "Weight",
+  "Length"
+)
+
+# Removing from frequency dataset
+freq$train <- freq$train |> select(-any_of(remove_vars))
+freq$test  <- freq$test  |> select(-any_of(remove_vars))
+
+# Removing from severity dataset
+sev$train  <- sev$train  |> select(-any_of(remove_vars))
+sev$test   <- sev$test   |> select(-any_of(remove_vars))
+```
+
+```{r interaction-plots}
+
+# Boxplot: Power distribution by Type of Risk
+p1 <- ggplot(freq$train, aes(x = as.factor(Type_risk), y = Power)) +
+  geom_boxplot() +  # Draw boxplots of Power for each Type_risk
+  labs(
+    title = "Power by Type Risk",
+    x = "Type Risk",
+    y = "Power"
+  ) +
+  theme_minimal()
+
+# Scatterplot: Vehicle Age vs Power with linear trend
+p2 <- ggplot(freq$train, aes(x = Vehicle_age, y = Power)) +
+  geom_point(alpha = 0.3) +  # Plot points, semi-transparent
+  geom_smooth(
+    method = "lm",
+    se = FALSE,
+    color = "green"
+  ) +  # Addding linear trend line
+  labs(
+    title = "Vehicle Age vs Power",
+    x = "Vehicle Age",
+    y = "Power"
+  ) +
+  theme_minimal()
+
+# Scatterplot: Age vs Frequency, coloured by Second Driver
+p3 <- ggplot(
+  freq$train,
+  aes(
+    x = Age,
+    y = N_claims_year,
+    color = as.factor(Second_driver)
+  )
+) +
+  geom_jitter(
+    alpha = 0.3,
+    width = 0.5,
+    height = 0.1
+  ) +  # Jitter points to reduce overplotting
+  geom_smooth(
+    method = "lm",
+    se = FALSE,
+    size = 2,
+    color = "black",
+    aes(group = as.factor(Second_driver)),
+    show.legend = FALSE
+  ) +  # Separate best-fit lines for each Second_driver group
+  geom_smooth(
+    method = "lm",
+    se = FALSE,
+    size = 1.5
+  ) +  # Overall best-fit line
+  scale_color_manual(values = c("deepskyblue", "darkorange")) +
+  labs(
+    title = "Age vs Frequency by Second Driver",
+    x = "Age",
+    y = "Frequency",
+    color = "Second Driver"
+  ) +
+  guides(color = guide_legend(title = "Second Driver")) +
+  theme_minimal()
+
+# Scatterplot: Age vs log(Severity), coloured by Second Driver
+p4 <- ggplot(
+  sev$train,
+  aes(
+    x = Age,
+    y = log(Severity),
+    color = as.factor(Second_driver)
+  )
+) +
+  geom_jitter(
+    alpha = 0.3,
+    width = 0.5,
+    height = 0.1
+  ) +  # Jitter points to reduce overplotting
+  geom_smooth(
+    method = "lm",
+    se = FALSE,
+    size = 2,
+    color = "black",
+    aes(group = as.factor(Second_driver)),
+    show.legend = FALSE
+  ) +  # Separate best-fit lines for each Second_driver group
+  geom_smooth(
+    method = "lm",
+    se = FALSE,
+    size = 1.5
+  ) +  # Overall best-fit line
+  scale_color_manual(values = c("deepskyblue", "darkorange")) +
+  labs(
+    title = "Age vs log(Severity) by Second Driver",
+    x = "Age",
+    y = "log(Severity)",
+    color = "Second Driver"
+  ) +
+  guides(color = guide_legend(title = "Second Driver")) +
+  theme_minimal()
+
+# Arrange all four plots in a 2x2 grid for visual comparison
+gridExtra::grid.arrange(
+  p1,
+  p2,
+  p3,
+  p4,
+  ncol = 2
+)
+```
+
+To improve model specification, we explore interaction effects among key predictors, selected through economic intuition.
+
+The Power by Type of Risk plot reveals large differences in vehicle power across risk categories. 
+Motorbikes and Agricultural vehicles cluster at lower power, while Vans and PassengerCars exhibit higher mean power and much greater dispersion. 
+This suggests that the marginal effect of power on risk varies by vehicle type, motivating the inclusion of a `Power x Type_risk` interaction.
+
+Similarly, the Vehicle Age vs. Power scatter plot reveals a strong negative relationship: newer vehicles tend to be more powerful while older vehicles cluster at low power. 
+Vehicle age may therefore influence targets indirectly through power, supporting the inclusion of a `Power x Vehicle_age` interaction.
+
+From the Age vs. Frequency by Second Driver plot, we observe a clear nonlinear relationship: frequency rises with age until around 50, after which it declines. 
+This aligns with standard actuarial intuition—even though driving skill improves with experience, middle-aged individuals tend to have the highest driving exposure, and as they reach old age, tend to reduce mileage and exit the driving population—motivating the inclusion of a polynomial `Age^2` specification in the frequency model.
+
+Although the difference in frequency between policies with and without a second driver is small, the high dimensionality of the data and low overall frequency mean that even modest effects can be meaningful. 
+The log(severity) plot shows consistently higher average claim costs for policies with a second driver, though the non-linear age effect is weaker, likely because severity depends more on accident magnitude and exposure than age-related driving behaviour.
+
+The discussed interaction terms and non-linear specifications will be [included accordingly](#code-MLR-spec).
+
+
+## Model Implementation and Evaluation
+
+### Base Model Specification
+
+```{r overdispersion}
+
+# Fitting base frequency model (no interactions/polynomials)
+p_freq_glm_base <- glm(
+  N_claims_year ~ .,
+  data = freq$train,
+  family = poisson
+)
+
+# Calculating dispersion (residual deviance/ residual d.f.)
+p_dispersion <- sum(
+  residuals(p_freq_glm_base, type = "pearson")^2
+) / df.residual(p_freq_glm_base)
+cat(sprintf(
+  "Poisson overdispersion statistic: %.3f\n",
+  p_dispersion
+))
+```
+
+Fitting the Poisson GLM revealed a [dispersion statistic of ~2.452](#code-overdispersion), indicating extreme overdispersion (i.e., $\sigma^2 > \mu$), thus violating the fundamental Poisson assumption that $\sigma^2 = \mu$. 
+Overdispersion can lead to underestimated standard errors and inflated significance, compromising the reliability of inferences. 
+
+To address this, we will instead use a negative binomial model, which introduces an additional dispersion parameter ($\theta$) such that (\ref{eq:nbvar}):
+
+\begin{equation}
+Var(Y_i) = \mu_i + \frac{\mu_i^2}{\theta}
+\tag{5}
+\label{eq:nbvar}
+\end{equation}
+<div style="text-align: right"> *(Nguyen, 2025)* </div>
+\
+
+allowing the variance to exceed the mean and accounting for overdispersion. Importantly, the negative binomial model has an identical log-linear structure and interpretability; therefore, for our purposes, it only changes the underlying distribution so it better fits our overdispersed data.
+
+```{r nb-comparison}
+library(MASS)    # For negative binomial
+library(DHARMa)  # For residual diagnostics
+
+# 3. Negative Binomial GLM
+nb_freq_glm_base <- glm.nb(
+  N_claims_year ~ .,
+  data = freq$train
+)
+# Calculating overdispersion for Negative Binomial model
+nb_dispersion <- sum(
+  residuals(nb_freq_glm_base, type = "pearson")^2
+) / df.residual(nb_freq_glm_base)
+cat(sprintf(
+  "Negative Binomial overdispersion statistic: %.3f\n",
+  nb_dispersion
+))
+
+# Comparing AIC between the two models
+aic_values <- c(
+  Poisson = AIC(p_freq_glm_base),
+  NegBin = AIC(nb_freq_glm_base)
+)
+aic_table <- data.frame(
+  Model = names(aic_values),
+  AIC = as.numeric(aic_values)
+)
+knitr::kable(
+  aic_table,
+  caption = "[**Table 3: **AIC values for Poisson and Negative Binomial models](#code-nb-comparison)",
+  digits = 2
+)
+
+# Setting our fit negative binomial model as the base model for ANOVA comparison
+freq_glm_base <- nb_freq_glm_base
+```
+
+Upon implementing the [negative binomial model](#code-nb-comparison), the dispersion statistic reduced to ~1.017, indicating that our model now accurately captures the variance structure of the data, with negligible remaining overdispersion.
+Also, the negative binomial model achieved a substantially lower AIC than the Poisson model, thus demonstrating a significantly better fit to the claim count data.  
+
+```{r MLR-spec}
+## Model ANOVA comparison: base vs. extended
+# Fitting base severity model (no interactions/polynomials)
+sev_lm_base <- lm(
+  log(Severity) ~ .,
+  data = sev$train
+)
+
+# Fitting extended severity model (w/ interactions)
+sev_lm_ext <- lm(
+  log(Severity) ~ . + Power:Type_risk + Power:Vehicle_age +
+    Age:Second_driver,
+  data = sev$train
+)
+
+# Comparing severity models using ANOVA (F-test)
+anova_sev <- anova(
+  sev_lm_base,
+  sev_lm_ext
+)
+# Converting to dataframe and using kable for better display
+anova_sev <- as.data.frame(anova_sev)
+knitr::kable(
+  anova_sev,
+  caption = "[**ANOVA Comparison for Severity Models**](#MLR-spec)",
+  digits = 3
+)
+
+# Fitting extended frequency nb model (w/ interactions and polynomial)
+freq_glm_ext <- glm.nb(
+  N_claims_year ~ . + Power:Type_risk + Power:Vehicle_age + I(Age^2) +
+    Age:Second_driver,
+  data = freq$train
+)
+
+# Comparing frequency models using ANOVA (likelihood ratio test)
+# Poisson/NegBin GLM use deviance, which follows (asymptotically) a Chi-squared distribution
+anova_freq <- anova(
+  freq_glm_base,
+  freq_glm_ext,
+  test = "Chisq"
+)
+
+# Remove the 'Model' column if present (for better table display)
+anova_freq$Model <- NULL
+
+anova_freq <- as.data.frame(anova_freq)
+knitr::kable(
+  anova_freq,
+  caption = "[**ANOVA Comparison for Frequency Models**](#code-MLR-spec)",
+  digits = 3
+)
+
+# For subsequent steps, use the extended models (substantiated by ANOVA results)
+sev_lm <- sev_lm_ext
+freq_glm <- freq_glm_ext
+```
+
+To assess the validity of including these interaction terms, an [ANOVA comparison was performed](#code-ANOVA-comp) for both models, with the results shown above.
+For the severity model, the ANOVA F-test shows a statistically significant improvement in fit when interaction terms are included with an RSS reduction of ~70, and a $p$-value < 0.001, meaning this result is significant at any conventional significance level.
+Similarly, the frequency model's ANOVA likelihood ratio test (the appropriate MLE analogue for negative binomial) indicates a significant improvement in fit with a $\Delta\text{Deviance}$ (same as LR stat.) of ~73, again, statistically significant at $p$ is effectively zero. Given these results, we will proceed with the extended models for both frequency and severity.
+
+Before running further diagnostics, [outliers were identified](#code-removing-outliers) and removed from the severity model using the heuristic threshold $|\text{studentized residual}| > 3$, and the model was then refit on this cleaned dataset. 
+Outliers were not removed from the frequency model, as for count models, extreme counts are a natural part of the data and removing them can distort model fit.
+
+```{r removing-outliers}
+# Remove outliers for severity model only (studentized residuals > 3)
+studres_sev <- rstudent(sev_lm)
+outlier_idx_sev <- which(abs(studres_sev) > 3)
+cat(sprintf(
+  "Severity Model: %d outliers detected and removed (|std. residual| > 3)\n",
+  length(outlier_idx_sev)
+))
+# Removing outliers if they exist
+if (length(outlier_idx_sev) > 0) {
+  sev_cleaned <- sev$train[-outlier_idx_sev, ]
+} else {
+  sev_cleaned <- sev$train
+}
+# Refitting severity model on cleaned data
+sev_lm <- lm(
+  log(Severity) ~ . + Power:Type_risk + Power:Vehicle_age + Age:Second_driver,
+  data = sev_cleaned
+)
+```
+
+```{r DHARMa-diagnostics}
+library(DHARMa)  # For residual diagnostics
+# DHARMa diagnostics
+cat(
+  "\nDHARMa diagnostics for Negative Binomial:\n"
+)
+res_nb <- simulateResiduals(
+  fittedModel = freq_glm,
+  plot = TRUE
+)
+```
+
+The [DHARMa plot](#code-DHARMa-diagnostics) works by generating residuals that behave like ordinary residuals, but are standardised and uniform under the negative binomial model assumptions.
+The QQ plot indicates the residuals closely follow the expected uniform distribution (KS $p = 0.42$), and the dispersion test ($p = 0.776$) confirms that the variance is correctly captured, indicating the model fits the data well (supported by residuals vs. predicted plot showing no systematic patterns).
+However, we do observe significant outliers, likely because of zero inflation or rare, large claim counts, expected for insurance data. As these outliers reflect genuine risk structure rather than data errors, it is standard and appropriate to retain them.
+
+```{r sev-lm-diagnostics}
+# Displaying 2x2 grid of severity model diagnostics
+par(mfrow = c(2, 2))
+plot(sev_lm, which = 1, main = "Sev: Residuals vs Fitted")
+plot(sev_lm, which = 2, main = "Sev: Normal Q-Q")
+plot(sev_lm, which = 3, main = "Sev: Scale-Location")
+plot(sev_lm, which = 5, main = "Sev: Residuals vs Leverage")
+```
+
+Now we will analyse diagnostic plots for the severity model, to assess the validity of regression assumptions.
+
+**Residuals vs. Fitted:** residuals are symmetrically distributed around zero with no strong funnelling, and only minor non-linearity at each tail, indicating that the assumptions of linearity and homoscedasticity are reasonably satisfied, and the model provides an adequate fit to the data.
+
+**Normal Q-Q:** residuals follow the line closely, with only minor deviations at the tails, supporting approximate normality, which is important for valid inference.
+
+**Scale-Location Plot:** For the severity model, residual spread is relatively constant across fitted values, with only slight curvature, indicating approximate homoskedasticity and a good overall fit.
+
+**Residuals vs Leverage:**  The severity model shows low leverage overall, with residuals mostly within ±3. There are a few outliers highlighted (13342, 4125 and 1134), however, their leverage is relatively low (~0.05 at the most), and do not dramatically distort the model's trend (as they are clustered near zero), indicating robustness to individual observations.
+
+```{r MLR-error}
+# Computing test set error for severity and frequency models
+# Severity model: MSE on log-scale (test set)
+sev_test_preds <- predict(sev_lm, newdata = sev$test)
+sev_test_mse <- mean((log(sev$test$Severity) - sev_test_preds)^2)
+cat(
+  sprintf(
+    "Severity Model Test MSE (log-scale): %.3f\n",
+    sev_test_mse
+  )
+)
+
+# Frequency model: Test set deviance (negative binomial)
+# Predicting frequency model on test set
+freq_test_preds <- predict(freq_glm, newdata = freq$test, type = "response")
+test_y <- freq$test$N_claims_year
+test_mu <- freq_test_preds
+test_theta <- freq_glm$theta
+
+# Negative binomial deviance (test set)
+calc_dev <- function(y, mu, theta) {
+  2 * sum(
+    y * log(ifelse(y == 0, 1, y / mu)) -
+      (y + theta) * log((y + theta) / (mu + theta))
+  )
+}
+test_deviance <- calc_dev(test_y, test_mu, test_theta)
+cat(sprintf("Frequency Model Test Deviance: %.3f\n", test_deviance))
+```
+
+Here we report the [final test errors for both models](#code-MLR-error), which will be used as baselines for comparison with later models. For the frequency model, we use test deviance rather than MSE because it better reflects predictive accuracy for count data (because it accounts for its probabilistic nature).
+
+|| Base MLR/GLM | 
+|- | - 
+| Severity Test MSE (log-scale) | 2.761 |
+| Frequency Test Deviance | 10504.883 |
+
+
+Note that we did not remove variables based on $p$-values, since they ignore joint effects/interactions and can be misleading in complex pricing models. Instead, dimensionality-reduction approaches (like backward stepwise) provide better ways of optimising model performance while preserving interpretability.
+
+```{r error-acc-metrics}
+# Calculating R^2 for severity model on test set (log-scale)
+sev_test_actual <- log(sev$test$Severity)
+sev_test_mean <- mean(sev_test_actual)
+sev_test_ss_res <- sum((sev_test_actual - sev_test_preds)^2)
+sev_test_ss_tot <- sum((sev_test_actual - sev_test_mean)^2)
+sev_test_r2 <- 1 - (sev_test_ss_res / sev_test_ss_tot)
+cat(
+  sprintf(
+    "Severity Model Test R^2 (log-scale): %.3f\n",
+    sev_test_r2
+  )
+)
+
+# Null deviance (test set, mean only)
+test_mu_null <- rep(mean(test_y), length(test_y))
+null_deviance <- calc_dev(test_y, test_mu_null, test_theta)
+
+# Pseudo R^2
+pseudo_r2 <- 1 - (test_deviance / null_deviance)
+cat(
+  sprintf("Frequency Model Test Pseudo R^2 (Deviance-based): %.3f\n", pseudo_r2)
+)
+```
+
+For our frequency model, we also obtain a [test pseudo-$R^2$ of ~0.124](#code-error-acc-metrics), meaning 12.4% of the deviance is explained by our model. Although this may seem low by traditional OLS standards, since deviation is a stricter measure (which penalizes small deviances heavily), and insurance data is inherently complex, this value actually suggests that our model captures overall frequency patterns well and works well as a baseline (and in fact, this is a typical value for insurance count models).
+
+For the severity model, we obtain a [test $R^2$ of ~0.019](#code-error-acc-metrics). While this appears weak, claim severity is inherently difficult to predict due to extreme skewness and rare large losses that dominate error measures. In actuarial practice, the objective is not precise prediction of individual claims but to correctly differentiate risk (that is, to assess how much riskier or safer one policyholder is relative to another) in support of pricing and risk segmentation. From this perspective, even a low $R^2$ can provide a realistic baseline for actuarial use.
+
+Overall, our models reveal that, at least in an actuarial context, observable risk policies and risk characteristics capture meaningful patterns in claims frequency and severity, providing a reasonable baseline for risk-based pricing.
+
+### Stepwise Selection
+```{r backward-stepwise}
+## Stepwise AIC selection and AIC path plotting
+# Running backward stepwise selection and store AIC path
+sev_step <- step(sev_lm, direction = "backward", trace = 0)
+sev_aic_path <- sev_step$anova$AIC
+
+freq_step <- step(freq_glm, direction = "backward", trace = 0)
+freq_aic_path <- freq_step$anova$AIC
+
+# Helper: extract number of predictors at each step from step anova table
+# Handles both Terms and Step columns, returns 0 if only intercept
+extract_n_pred <- function(anova_table) {
+  # If Terms column exists (preferred)
+  if ("Terms" %in% names(anova_table)) {
+    sapply(anova_table$Terms, function(x) {
+      # Removing whitespace and explicit intercept
+      x <- gsub("\\s", "", x)
+      x <- gsub("\\+Intercept", "", x)
+      # If empty, only intercept remains
+      if (x == "") return(0)
+      # Count predictors by splitting on '+'
+      length(strsplit(x, "\\+")[[1]])
+    })
+    # If Step column exists (older R versions)
+  } else if ("Step" %in% names(anova_table)) {
+    sapply(anova_table$Step, function(x) {
+      # Remove response, whitespace
+      x <- gsub("~", "", x)
+      x <- gsub("\\s", "", x)
+      if (x == "") return(0)
+      length(strsplit(x, "\\+")[[1]])
+    })
+  } else {
+    # Fallback: return NA if neither column exists
+    rep(NA, nrow(anova_table))
+  }
+}
+
+# Number of predictors at each step for each model
+sev_n_pred <- extract_n_pred(sev_step$anova)
+freq_n_pred <- extract_n_pred(freq_step$anova)
+
+# Also extracting using Df column for robustness (not used for plotting)
+sev_n_pred_df <- max(sev_step$anova$Df, na.rm = TRUE) - sev_step$anova$Df
+freq_n_pred_df <- max(freq_step$anova$Df, na.rm = TRUE) - freq_step$anova$Df
+
+# Printing variables removed at each step (excluding full model)
+cat("\nSeverity model: variables removed at each step:\n")
+if (length(sev_step$anova$Step) > 1) {
+  for (i in 2:length(sev_step$anova$Step)) {
+    cat(sprintf("  Step %d: %s\n", i - 1, sev_step$anova$Step[i]))
+  }
+} else {
+  cat("  No variables removed.\n")
+}
+cat("\nFrequency model: variables removed at each step:\n")
+if (length(freq_step$anova$Step) > 1) {
+  for (i in 2:length(freq_step$anova$Step)) {
+    cat(sprintf("  Step %d: %s\n", i - 1, freq_step$anova$Step[i]))
+  }
+} else {
+  cat("  No variables removed.\n")
+}
+```
+
+```{r backward-stepwise-plot}
+# Plotting AIC vs. step number for both models, x-axis starts at 0 (full model)
+par(mfrow = c(1, 2))
+plot(
+  0:(length(sev_aic_path) - 1), sev_aic_path,
+  xlab = "Variables Removed (Step)", ylab = "AIC",
+  type = "b", main = "Severity: AIC by Step"
+)
+# Adding minimum AIC point markers
+min_idx <- which.min(sev_aic_path)
+points(
+  min_idx - 1, sev_aic_path[min_idx],
+  col = "red", cex = 2, pch = 4, lwd = 2
+)
+plot(
+  0:(length(freq_aic_path) - 1), freq_aic_path,
+  xlab = "Variables Removed (Step)", ylab = "AIC",
+  type = "b", main = "Frequency: AIC by Step"
+)
+min_idx <- which.min(freq_aic_path)
+points(
+  min_idx - 1, freq_aic_path[min_idx],
+  col = "red", cex = 2, pch = 4, lwd = 2
+)
+par(mfrow = c(1, 1))
+```
+
+```{r backward-stepwise-error}
+## Fitting models with AIC-minimizing variables and evaluate on test set
+
+# 1. Getting the formula for the minimized AIC model from stepwise selection
+sev_best_formula <- formula(sev_step)
+freq_best_formula <- formula(freq_step)
+
+# 2. Fitting models on training data using these formulas
+sev_best <- lm(sev_best_formula, data = sev$train)
+freq_best <- glm.nb(freq_best_formula, data = freq$train)
+
+# 3. Predictting on test set and computeing metrics
+# Severity: Test MSE (log-scale)
+sev_test_preds <- predict(sev_best, newdata = sev$test)
+sev_test_mse <- mean((log(sev$test$Severity) - sev_test_preds)^2)
+cat(
+  sprintf(
+    "Stepwise Severity Model Test MSE (log-scale): %.3f\n",
+    sev_test_mse
+  )
+)
+
+# Frequency: Test set deviance (negative binomial)
+freq_test_preds <- predict(freq_best, newdata = freq$test, type = "response")
+test_y <- freq$test$N_claims_year
+test_mu <- freq_test_preds
+test_theta <- freq_best$theta
+# Calculating deviance using function from before
+test_deviance <- calc_dev(test_y, test_mu, test_theta)
+cat(sprintf("Stepwise Frequency Model Test Deviance: %.3f\n", test_deviance))
+```
+
+[Backward stepwise selection](#code-backward-stepwise) was used because motor insurance pricing is inherently high-dimensional, with claim outcomes driven by many interdependent and confounding risk factors, making low-dimensional models insufficient for meaningful prediction. 
+Starting from a full specification (and reducing down), better reflects industry practice and reduces the risk of excluding variables whose effects only become apparent once other rating factors are controlled for. 
+Model selection was based on AIC, which is well-suited to GLMs (unlike other common metrics) and prioritises predictive performance; BIC was considered overly restrictive in this context, particularly for the large-sample frequency model.
+
+|| Base MLR/GLM | BSS |
+|- | - | - |
+| Severity Test MSE (log-scale) | 2.761 | 2.761 |
+| Frequency Test Deviance | 10504.883 | 10503.354 |
+
+The stepwise severity model achieves a test MSE (log-scale) of 2.761, and the stepwise frequency model a test deviance of 10,503.354, both very similar to their respective base models. 
+This indicates that the removed variables (e.g. Type_risk:Power, Distribution_channel, Past_claims_history, Max_products, Payment) contributed little additional predictive power once other covariates were included. 
+While overall error reductions are modest, backward stepwise selection meaningfully improves parsimony and interpretability without degrading out-of-sample performance, which is a key advantage in actuarial modelling.
+
+The stepwise severity and frequency models achieve test errors very similar to their respective base models, indicating little change in out-of-sample performance. 
+This suggests that the removed variables (e.g., `Max_products`, `Payment`) contributed minimal additional predictive power once other covariates were controlled for. 
+While overall error reductions are modest, backward stepwise selection reduces complexity and enchances interpretability without sacrificing predictive accuracy, which is a key consideration in actuarial modelling.
+
+### Ridge and Lasso Regression
+```{r defining-model-matrices}
+library(glmnet)  # For ridge/lasso regression
+
+
+## Preparing design matrices for glmnet and PCR/PLS (using extended models)
+# For severity
+sev_formula <- log(Severity) ~ . + Power:Type_risk + Power:Vehicle_age +
+  Age:Second_driver
+sev_x_train <- model.matrix(sev_formula, data = sev$train)[, -1]
+sev_x_test  <- model.matrix(sev_formula, data = sev$test)[, -1]
+sev_y_train <- log(sev$train$Severity)
+sev_y_test  <- log(sev$test$Severity)
+
+# For frequency
+freq_formula <- N_claims_year ~ . + Power:Type_risk + Power:Vehicle_age +
+  I(Age^2) + Age:Second_driver
+freq_x_train <- model.matrix(freq_formula, data = freq$train)[, -1]
+freq_x_test  <- model.matrix(freq_formula, data = freq$test)[, -1]
+freq_y_train <- freq$train$N_claims_year
+freq_y_test  <- freq$test$N_claims_year
+
+# Extracting theta from extended NB model for glmnet NegBin family
+freq_theta <- freq_glm$theta
+```
+
+```{r ridge}
+# Ridge CV: Frequency (NegBin) and Severity (log) side by side
+par(mfrow = c(1, 2))
+# Ridge for frequency (NegBin)
+freq_ridge_cv <- cv.glmnet(
+  freq_x_train, freq_y_train, alpha = 0,
+  family = MASS::negative.binomial(theta = freq_theta)
+)
+plot(freq_ridge_cv, main = "Frequency Ridge CV (NegBin)")
+# Ridge for severity (OLS, log-scale)
+sev_ridge_cv <- cv.glmnet(sev_x_train, sev_y_train, alpha = 0)
+plot(sev_ridge_cv, main = "Severity Ridge CV (log)")
+par(mfrow = c(1, 1))
+# Printing lambda.min for both Ridge models
+cat(
+  sprintf("Frequency Ridge lambda.min (NegBin): %.5f\n", freq_ridge_cv$lambda.min)
+)
+cat(
+  sprintf("Severity Ridge lambda.min (log): %.5f\n", sev_ridge_cv$lambda.min)
+)
+```
+
+```{r lasso}
+## Lasso CV: Frequency (NegBin) and Severity (log) side by side
+par(mfrow = c(1, 2))
+# Lasso for frequency (NegBin)
+freq_lasso_cv <- cv.glmnet(
+  freq_x_train, freq_y_train, alpha = 1,
+  family = MASS::negative.binomial(theta = freq_theta)
+)
+plot(freq_lasso_cv, main = "Frequency Lasso CV (NegBin)")
+# Lasso for severity (OLS, log-scale)
+sev_lasso_cv <- cv.glmnet(sev_x_train, sev_y_train, alpha = 1)
+plot(sev_lasso_cv, main = "Severity Lasso CV (log)")
+par(mfrow = c(1, 1))
+# Printing lambda.min for both Lasso models
+cat(
+  sprintf("Frequency Lasso lambda.min (NegBin): %.5f\n", freq_lasso_cv$lambda.min)
+)
+cat(
+  sprintf("Severity Lasso lambda.min (log): %.5f\n", sev_lasso_cv$lambda.min)
+)
+```
+
+```{r ridge-lasso-errors}
+## Computing test errors for Lasso and Ridge models
+
+# Lasso: Severity (OLS, log-scale)
+sev_lasso_pred <- predict(
+  sev_lasso_cv, newx = sev_x_test, s = "lambda.min"
+)
+sev_lasso_mse <- mean((sev_y_test - sev_lasso_pred)^2)
+
+# Lasso: Frequency (NegBin)
+freq_lasso_pred <- predict(
+  freq_lasso_cv, newx = freq_x_test, s = "lambda.min", type = "response"
+)
+# Use the same deviance function as before
+freq_lasso_mse <- calc_dev(freq_y_test, freq_lasso_pred, freq_theta)
+
+# Ridge: Severity (OLS, log-scale)
+sev_ridge_pred <- predict(
+  sev_ridge_cv, newx = sev_x_test, s = "lambda.min"
+)
+sev_ridge_mse <- mean((sev_y_test - sev_ridge_pred)^2)
+
+# Ridge: Frequency (NegBin)
+freq_ridge_pred <- predict(
+  freq_ridge_cv, newx = freq_x_test, s = "lambda.min", type = "response"
+)
+freq_ridge_mse <- calc_dev(freq_y_test, freq_ridge_pred, freq_theta)
+
+# Summarize test errors in a table
+test_errors <- data.frame(
+  Model = c(
+    "Severity Ridge (log-scale)",
+    "Frequency Ridge (NegBin)",
+    "Severity Lasso (log-scale)",
+    "Frequency Lasso (NegBin)"
+  ),
+  Test_Error = c(
+    sev_ridge_mse,
+    freq_ridge_mse,
+    sev_lasso_mse,
+    freq_lasso_mse
+  )
+)
+
+knitr::kable(
+  test_errors,
+  digits = 3,
+  col.names = c("Model", "Test Error (MSE/Deviance)"),
+  caption = "[**Table 5: **Test set errors for Lasso and Ridge](#code-ridge-lasso-errors)."
+)
+```
+
+Most of the cross-validation curves for ridge and lasso show broad, flat minima, indicating that predictive performance is largely insensitive to $\lambda$ (except for Ridge CV, but actual reduction is minimal). 
+The observed $\lambda$-min values are very small, meaning ridge only slightly shrinks most coefficients while lasso induces modest sparsity, zeroing few predictors. 
+These facts reflect a dataset where the signal is spread across many variables, and regularisation primarily stabilises coefficient estimates (only marginally, as coefficients were already relatively stable) and mitigates multicollinearity rather than substantially improving predictive accuracy.
+The CV bands highlight structural differences: severity exhibits wider bands likely due to higher noise and the influence of large values, while frequency shows much lower fold-to-fold variability, reflecting a more stable count process.
+
+
+|| Base MLR/GLM | BSS | Ridge | Lasso
+|- | - | - | - | - |
+| Severity Test MSE (log-scale) | 2.761 | 2.761 | 2.760 | 2.759 | 
+| Frequency Test Deviance | 10504.883 | 10503.354 | 10531.310 | 10508.064 |
+
+These conclusions are supported by the test errors: the minimal improvement over the base models indicates limited scope for variance reduction and suggests the original models were already well-specified, while the near-identical performance of ridge and lasso suggests the signal is neither sparse nor dense, with most predictors contributing moderately.
+
+
+### PCR and PLS
+
+```{r pcr-pls}
+library(pls) # For PCR and PLS regression
+## PCR and PLS for severity (log-scale, OLS)
+set.seed(123)  # For reproducibility
+# Fitting PCR model for severity (cross-validated MSEP)
+sev_pcr <- pcr(
+  sev_y_train ~ sev_x_train,
+  ncomp = min(ncol(sev_x_train), 20),
+  validation = "CV"
+)
+# Extracting cross-validated MSEP for each component count
+sev_pcr_msep <- MSEP(sev_pcr, estimate = "CV")$val[1, 1, ]
+# Finding optimal number of components (minimizes MSEP)
+sev_pcr_ncomp <- which.min(sev_pcr_msep) - 1  # -1: index 1 is intercept only
+
+# Fitting PLS model for severity
+sev_pls <- plsr(
+  sev_y_train ~ sev_x_train,
+  ncomp = min(ncol(sev_x_train), 20),
+  validation = "CV"
+)
+# Extracting cross-validated MSEP for each component count
+sev_pls_msep <- MSEP(sev_pls, estimate = "CV")$val[1, 1, ]
+# Find optimal number of components (minimizes MSEP)
+sev_pls_ncomp <- which.min(sev_pls_msep) - 1
+
+# Plotting PCR and PLS side-by side for severity
+par(mfrow = c(1, 2))  # 1 row, 2 columns
+# PCR: Severity
+plot(
+  0:(length(sev_pcr_msep) - 1), sev_pcr_msep,
+  type = "l", col = "red", lwd = 2,
+  xlab = "number of components", ylab = "MSEP (CV)",
+  main = "PCR: Severity"
+)
+abline(v = sev_pcr_ncomp, lty = 2, col = "red")
+mtext(
+  paste("Min at:", sev_pcr_ncomp),
+  side = 1, line = 2, at = sev_pcr_ncomp, col = "red"
+)
+# PLS: Severity
+plot(
+  0:(length(sev_pls_msep) - 1), sev_pls_msep,
+  type = "l", col = "blue", lwd = 2,
+  xlab = "number of components", ylab = "MSEP (CV)",
+  main = "PLS: Severity"
+)
+abline(v = sev_pls_ncomp, lty = 2, col = "blue")
+mtext(
+  paste("Min at:", sev_pls_ncomp),
+  side = 1, line = 2, at = sev_pls_ncomp, col = "blue"
+)
+```
+
+```{r pcr-pls-errors}
+# Predicting on test set using optimal number of components
+# PCR: Test error using minimum MSEP (17 components)
+sev_pcr_pred_min <- predict(sev_pcr, sev_x_test, ncomp = sev_pcr_ncomp)
+sev_pcr_mse_min <- mean((sev_y_test - sev_pcr_pred_min)^2)
+cat(sprintf("PCR (Severity) Test MSE (min, 17 comps): %.3f\n", sev_pcr_mse_min))
+
+# PCR: Test error using 1SE rule (11 components, chosen visually)
+sev_pcr_ncomp_1se <- 11
+sev_pcr_pred_1se <- predict(sev_pcr, sev_x_test, ncomp = sev_pcr_ncomp_1se)
+sev_pcr_mse_1se <- mean((sev_y_test - sev_pcr_pred_1se)^2)
+cat(sprintf("PCR (Severity) Test MSE (1SE rule, 11 comps): %.3f\n", sev_pcr_mse_1se))
+
+# Predicting on test set using optimal number of components
+sev_pls_pred <- predict(sev_pls, sev_x_test, ncomp = sev_pls_ncomp)
+sev_pls_mse <- mean((sev_y_test - sev_pls_pred)^2)
+cat(sprintf("PLS (Severity) Test MSE (min, 10 comps): %.3f\n", sev_pls_mse))
+```
+  
+PCR and PLS were not applied to the frequency response, as these methods are designed for linear models with Gaussian responses and squared-error loss, whereas our frequency data is instead better modelled via a negative binomial distribution. 
+Even if the normality assumption were ignored, overdispersion means that variance increases with the mean, so unexplained variation is no longer constant, meaning observed variance is not a reliable indicator of signal. 
+
+[With PCR](#code-pcr-pls), we found that 11 components minimized the training error (1SE rule), which is a relatively large result, given that in most applications, only a small set of components suffice to explain most of the data variability. 
+This suggests that the overall predictive signal of our data is weak (supported by our low $R^2$ results) and spread across multiple predictors rather than concentrated in a few dominant directions. 
+[PLS](#code-pcr-pls), which instead maximises covariance with the response, achieved its minimum error with slightly fewer components than PCR, indicating that some directions in the predictor space are more directly related to severity. Nevertheless, the improvement remains small, indicating that while response-aligned structure exists, it is again weak and scattered (consistent with our other dimensionality reduction methods).
+
+|| Base MLR/GLM | BSS | Ridge | Lasso | PCR | PLS
+|- | - | - | - | - | - | - |
+| Severity Test MSE (log-scale) | 2.761 | 2.761 | 2.760 | 2.759 | 2.756 | 2.757 |
+| Frequency Test Deviance | 10504.883 | 10503.354 | 10531.310 | 10508.064 | N/A | N/A |
+
+In terms of predictive performance, PCR achieved a slightly lower test error than the base linear regression model, and performed comparably to PLS, which used slightly fewer components. 
+Although these methods captured some additional structure in the data, the improvements were small relative to the base models, indicating that that while  dimensionality reduction provides limited benefit for improving predictions, especially when considering that they sacrifice interpretability, which is often a key requirement for insurance pricing models, for only a marginal gain in accuracy.
+
+### Regression Trees
+
+```{r sev-tree}
+library(tree) # For regression trees
+
+## Fitting a regression tree to log(severity) using all predictors
+sev_tree <- tree(log(Severity) ~ ., data = sev$train)
+
+# Printing a summary of the fitted severity tree
+summary(sev_tree)
+
+# Check if the tree has more than one terminal node
+if (length(unique(sev_tree$where)) > 1) {
+  # Plot the tree structure if there are splits
+  plot(sev_tree)
+  text(sev_tree, pretty = 0)
+} else {
+  # Inform the user if the tree is just a stump (one node)
+  cat(
+    "Severity regression tree has only a single node; no splits found.\n"
+  )
+}
+```
+
+```{r frequency-tree}
+library(rpart)
+library(ggplot2)
+
+# Fitting full Poisson regression tree to frequency data
+freq_p_tree <- rpart(
+  N_claims_year ~ .,
+  data = freq$train,
+  method = "poisson"
+)
+
+# Get cp table for possible prunings
+cp_table <- freq_p_tree$cptable
+sizes <- cp_table[, "nsplit"] + 1  # Number of terminal nodes
+
+# Preparing results data frame for CV only (xerror is deviance for Poisson)
+results <- data.frame(
+  tree_size = sizes,
+  cv_dev = cp_table[, "xerror"],
+  cv_se = cp_table[, "xstd"]
+)
+
+# Finding the index of the minimum CV deviance
+min_idx <- which.min(results$cv_dev)
+optimal_cp <- cp_table[min_idx, "CP"]
+optimal_tree_size <- results$tree_size[min_idx]
+
+# Plotting CV deviance vs tree size, with red X at minimum
+ggplot(results, aes(x = tree_size, y = cv_dev)) +
+  geom_line(color = "darkcyan") +
+  geom_point(color = "darkcyan") +
+  geom_errorbar(
+    aes(ymin = cv_dev - cv_se, ymax = cv_dev + cv_se),
+    width = 0.2,
+    color = "darkcyan"
+  ) +
+  geom_point(
+    data = results[min_idx, ],
+    aes(x = tree_size, y = cv_dev),
+    color = "red",
+    shape = 4,
+    size = 4,
+    stroke = 2
+  ) +
+  labs(
+    x = "Tree Size (alpha)",
+    y = "Cross-Validation Poisson Deviance",
+    title = "CV Poisson Deviance vs Tree Size for Poisson Regression Tree"
+  ) +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(size = 16, face = "bold", hjust = 0.5)
+  )
+
+# Pruning the tree to the optimal cp
+optimal_tree <- prune(freq_p_tree, cp = optimal_cp)
+
+# Printing and plotting the optimal tree
+print(optimal_tree)
+par(mar = c(4, 4, 4, 8), xpd = TRUE)
+plot(optimal_tree, asp = NA)
+text(optimal_tree, pretty = 0)
+
+# Function to calculate deviance
+poisson_deviance <- function(y, mu) {
+  2 * sum(ifelse(y == 0, mu, y * log(y / mu) - (y - mu)))
+}
+
+# Predicting on the test set using the optimal tree
+test_pred <- predict(optimal_tree, newdata = freq$test)
+test_dev <- poisson_deviance(freq$test$N_claims_year, test_pred)
+
+# Printing the test Poisson deviance for the optimal tree
+cat(sprintf("Test Deviance for optimal tree: %.3f\n", test_dev))
+```
+
+For the severity model, [fitting a regression](#code-sev-tree) tree produced only a single terminal node. 
+This likely reflects the extremely low $R^2$ (0.019), indicating minimal signal for splitting, and effectively ruling out tree- or ensemble-based methods for severity.
+
+|| Base MLR/GLM | BSS | Ridge | Lasso | PCR | PLS | Regression Tree
+|- | - | - | - | - | - | - | - |
+| Severity Test MSE (log-scale) | 2.761 | 2.761 | 2.760 | 2.759 | 2.756 | 2.757 | N/A |
+| Frequency Test Deviance | 10504.883 | 10503.354 | 10531.310 | 10508.064 | N/A | N/A | 29006.799 |
+
+[The frequency model’s optimal tree](#code-frequency-tree) (size 5) is shallow, capturing only limited structure in features like policies in force, lapse, and payment, suggesting that other predictors have weak or mostly linear effects. 
+Despite segmenting the data in a very interpretable, intuitive way, and highlighting features with meaningful partioning power, the very high relative test deviance indicates that severe data imbalance (due to zero-inflation) and overdispersion leave little non-linear or interaction structure for trees to explot, with direct effects prevailing instead.
+
+## Ensemble Methods
+
+```{r randomforest}
+library(ranger) # For random forests with poisson tree
+library(caret)  # For caret tuning
+library(doParallel) # For parallel processing
+
+# Setting up parallel backend (to imrpove performance)
+cl <- makeCluster(parallel::detectCores() - 1)
+registerDoParallel(cl)
+
+# Defining mtry grid (3 values, adjust as needed)
+mtry_grid <- floor(seq(1, ncol(freq$train) - 1, length.out = 3))
+
+# Caret tuning in one call, using Poisson splitrule
+set.seed(10)
+rf_cv <- train(
+  N_claims_year ~ .,
+  data = freq$train,
+  method = "ranger",
+  trControl = trainControl(method = "cv", number = 3),
+  tuneGrid = expand.grid(
+    mtry = mtry_grid,
+    splitrule = "poisson",
+    min.node.size = 5
+  ),
+  num.trees = 100, # fewer trees for speed during tuning
+  importance = "impurity"
+)
+
+stopCluster(cl) # stopping parallel backend
+
+# Getting best mtry
+best_mtry <- rf_cv$bestTune$mtry
+
+# Fitting final Poisson random forest with more trees
+rf_poisson <- ranger(
+  N_claims_year ~ .,
+  data = freq$train,
+  num.trees = 500,
+  mtry = best_mtry,
+  min.node.size = 5,
+  importance = "impurity",
+  splitrule = "poisson",
+  seed = 123
+)
+
+# Predicting on the test set
+test_pred <- predict(rf_poisson, data = freq$test)$predictions
+
+# Function to calculate Poisson deviance
+poisson_deviance <- function(y, mu) {
+  2 * sum(ifelse(y == 0, mu, y * log(y / mu) - (y - mu)))
+}
+
+# Calculating and printing test Poisson deviance
+test_dev <- poisson_deviance(freq$test$N_claims_year, test_pred)
+cat(sprintf("Test Deviance for optimal random forest: %.3f\n", test_dev))
+
+# Extracting variable importance
+importance_vals <- rf_poisson$variable.importance
+
+# Plotting variable importance barplot
+barplot(
+  sort(importance_vals, decreasing = TRUE),
+  horiz = TRUE,
+  las = 1,
+  main = "Variable Importance (Impurity)",
+  col = "steelblue",
+  xlab = "Importance"
+)
+``` 
+
+Bagging is largely subsumed by random forests: feature subsampling decorrelates trees and yields stronger variance reduction, and is greatly preferred when features are correlated (prevalent in insurance data), making standalone bagging impractical. 
+Boosting, which sequentially fits residuals, performs poorly in extremely noisy and overdispersed count data, where it tends to amplify noise rather than signal. Given the weak structure in the data, we will therefore focus on random forests, which are more robust to overfitting and noise, as they average many shallow, decorrelated trees.
+
+|| Base MLR/GLM | BSS | Ridge | Lasso | PCR | PLS | Regression Tree | Random Forest
+|- | - | - | - | - | - | - | - | - | - |
+| Severity Test MSE (log-scale) | 2.761 | 2.761 | 2.760 | 2.759 | 2.756 | 2.757 | N/A | N/A |
+| Frequency Test Deviance | 10504.883 | 10503.354 | 10531.310 | 10508.064 | N/A | N/A | 29006.799 | 22125.229
+
+
+Despite its robustness, [the random forest yields](#code-randomforest) mostly negative impurity-based importance scores, indicating that splits generally add noise rather than reduce deviance, and that variables previously flagged by a single tree reflect spurious structure. 
+Although aggregation improves performance relative to a single regression tree by reducing variance, the forest remains far worse than the base GLM (roughly twice the deviance), again implying that imbalance, overdispersion and predominantly additive effects limit the gains from non-linear partitioning.
+
+## Conclusions
+
+**Table 4: Final Results**
+
+|| Base MLR/GLM | BSS | Ridge | Lasso | PCR | PLS | Regression Tree | Random Forest
+|- | - | - | - | - | - | - | - | - | - |
+| Severity Test MSE (log-scale) | 2.761 | 2.761 | 2.760 | 2.759 | 2.756 | 2.757 | N/A | N/A |
+| Frequency Test Deviance | 10504.883 | 10503.354 | 10531.310 | 10508.064 | N/A | N/A | 29006.799 | 22125.229
+
+
+Overall, the results reinforce why actuarial modelling relies on baseline regression frameworks: these models achieved competitive, and often superior, out-of-sample performance, indicating that the underlying structure was already well captured. 
+Regularisation and dimensionality reduction offered only marginal error reductions, generally insufficient to justify added complexity, with the exception of backward stepwise selection, which identified several irrelevant variables without compromising accuracy or interpretability. 
+Tree-based methods performed poorly, reflecting their inability to learn stable structure in noisy, overdispersed claims data with weak, mostly additive effects, while their stochastic and unstable model generation is difficult to reconcile with the transparency and governance principles underpinning Solvency II.
+
+In terms of overall predictability, all models exhibited substantial error, reflecting the inherent randomness of insurance claims rather than poor specification. 
+A test pseudo-$R^2$ of around 0.12 for frequency is typical and indicates that systematic patterns are captured reasonably well, while large log-scale errors and very low $R^2$ for severity are expected due to extreme skewness and rare high-cost claims. Crucially, actuarial models are intended to differentiate risk for pricing and segmentation rather than to accurately predict individual claims, and the observed error magnitudes are consistent with this objective.
+
+A key strength of this analysis is the use of a large, real-world insurance dataset with relevant rating variables, enabling robust and realistic comparison across modelling approaches, although reliance on a single Spanish insurer may limit generalisability across markets or time periods. 
+The small performance differences across methods, while indicative of a well-specified baseline model, also limited insight into how alternative approaches might further improve model specification or uncover additional structure. 
+The primary limitation arose from the nature of insurance data: claim outcomes are highly imbalanced, potentially zero-inflated, and driven by many weak and interacting risk factors, which restrict both interpretability and predictive accuracy, as is typical in actuarial applications.
+
+## Appendix A: Variable Descriptions {#appendix-variable-descriptions}
+
+##### **Table 1** First set of variables in the dataset
+| Variable | Description |
+|---------|-------------|
+| ID | Internal identification number assigned to each annual contract formalized by an insured. Each policyholder can have multiple rows in the dataset, representing different annuities of the product. |
+| Date_start_contract | Start date of the policyholder's contract (DD/MM/YYYY). |
+| Date_last_renewal | Date of last contract renewal (DD/MM/YYYY). |
+| Date_next_renewal | Date of the next contract renewal (DD/MM/YYYY). |
+| Distribution_channel | Classifies the channel through which the policy was contracted. 0 for Agent and 1 for Insurance brokers. |
+| Date_birth | Date of birth of the insured declared in the policy (DD/MM/YYYY). |
+| Date_driving_licence | Date of issuance of the insured person's driver's license (DD/MM/YYYY). |
+| Seniority | Total number of years that the insured has been associated with the insurance entity, indicating their level of seniority. |
+| Policies_in_force | Total number of policies held by the insured in the insurance entity during the reference period. |
+| Max_policies | Maximum number of policies that the insured has ever had in force with the insurance entity. |
+| Max_products | Maximum number of products that the insured has simultaneously held at any given point in time. |
+| Lapse | Number of policies that the customer has cancelled or has been cancelled for nonpayment in the current year of maturity, excluding those that have been replaced by another policy. |
+| Date_lapse | Lapse date. Date of contract termination (DD/MM/YYYY). |
+| Payment | Last payment method of the reference policy. 1 represents a half-yearly administrative process and 0 indicates an annual payment method. |
+| Premium | Net premium amount associated with the policy during the current year. |
+| Cost_claims_year | Total cost of claims for the insurance policy during the current year. |
+| N_claims_year | Total number of claims incurred for the insurance policy during the current year. |
+| N_claims_history | Total number of claims filed throughout the entire duration of the insurance policy. |
+| R_Claims_history | Ratio of the number of claims filed for the specific policy to the total duration (whole years) of the policy in force. It provides an indication of the policy's claims frequency history. |
+
+
+##### **Table 2** Second set of variables in the dataset
+| Variable | Description |
+|---------|-------------|
+| Type_risk | Type of risk associated with the policy. Each value corresponds to a specific risk type: 1 for motorbikes, 2 for vans, 3 for passenger cars and 4 for agricultural vehicles. |
+| Area | Dichotomous variable indicating the area. 0 for rural and 1 for urban (more than 30,000 inhabitants) in terms of traffic conditions. |
+| Second_driver | 1 if there are multiple regular drivers declared, or 0 if only one driver is declared. |
+| Year_matriculation | Year of registration of the vehicle (YYYY). |
+| Power | Vehicle power measured in horsepower. |
+| Cylinder_capacity | Cylinder capacity of the vehicle. |
+| Value_vehicle | Market value of the vehicle on 31/12/2019. |
+| N_doors | Number of vehicle doors. |
+| Type_fuel | Specific kind of energy source used to power a vehicle. Petrol (P) or Diesel (D). |
+| Length | Length, in meters, of the vehicle. |
+| Weight | Weight, in kilograms, of the vehicle. |
+
+## Appendix B: Code
+
+##### Code nonzero-claims {#code-nonzero-claims}
+```{r nonzero-claims, echo=TRUE}
+# Count number of policies with non-zero claims (excluding missing values)
+n_nonzero <- sum(data_csv$N_claims_year > 0, na.rm = TRUE)
+# Calculate percentage of total
+pct_nonzero <- 100 * n_nonzero / nrow(data_csv)
+cat(sprintf("%d policies (%.2f%% of the sample) have non-zero claims.",
+            n_nonzero, pct_nonzero))
+```
+
+```{r appendix-print, results='asis', echo = FALSE}
+library(knitr)
+
+# Get all chunk labels
+labs <- knitr::all_labels()
+
+# Exclude the setup chunk
+labs <- setdiff(labs, c("setup", "appendix-print"))
+
+# Loop through the remaining labels
+for (lab in labs) {
+
+  # Header with label
+  cat(sprintf("##### Code %s {#code-%s}\n\n", lab, lab))
+
+  # Code block
+  cat("```r\n")
+  cat(knitr::knit_code$get(lab), sep = "\n")  # insert the code
+  cat("```\n\n")
+}
+```
+
+
+## References
+Bank of England (2024). Review of Solvency II: Adapting to the UK insurance market. Retrieved 27/12/2025, from
+https://www.bankofengland.co.uk/prudential-regulation/publication/2024/february/review-of-solvency-ii-adapting-to-the-uk-insurance-market-policy-statement
+
+Open Actuarial Textbooks. (n.d.). Loss Data Analytics (Chapter 7: Premium Foundations). Retrieved 27/12/2025, from 
+https://openacttexts.github.io/Loss-Data-Analytics/ChapPremiumFoundations.html
+
+Lledó, Josep; Pavía, Jose M. (2024), “Dataset of an actual motor vehicle insurance portfolio”, Mendeley Data, V2, doi: 10.17632/5cxyb5fp4f.2. Retrieved 27/12/2025, from 
+https://data.mendeley.com/datasets/5cxyb5fp4f/
+ 
+Lledó, Josep; & Pavía, Jose M. (2024). Dataset of an actual motor vehicle insurance portfolio.pdf. European Actuarial Journal. PDF retrieved 27/12/2025, from
+https://link.springer.com/article/10.1007/s13385-024-00398-0
+
+Chugani, V. (2024, September 11). Poisson Distribution: A Comprehensive Guide. Datacamp.com; DataCamp. retrieved 01/01/2026, from 
+https://www.datacamp.com/tutorial/poisson-distribution
+
+Nguyen, M. (2025, August 11). 7.5 Negative Binomial Regression | A Guide on Data Analysis. Bookdown.org. retrieved 03/01/2026, from
+https://bookdown.org/mike/data_analysis/sec-negative-binomial-regression.html
