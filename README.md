@@ -89,7 +89,7 @@ motor-insurance-pricing/
 ├── motor_insurance_data.csv        # The dataset
 ├── README.md                       # This file
 ├── report.pdf                      # The generated pdf output 
-└── report.rmd                # The rmarkdown file
+└── report.rmd                      # The rmarkdown file
 
 4 files
 ```
