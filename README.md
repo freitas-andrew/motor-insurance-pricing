@@ -40,7 +40,7 @@ The full project report is available in two formats
 
 - [**R (4.5.2+)**](https://cran.r-project.org/)
 
-- [**$\LaTeX$ distribution**](https://yihui.org/tinytex/) (for knitting to PDF output; [TinyTeX](https://yihui.org/tinytex/#installation) recommended).
+- [**LaTeX distribution**](https://yihui.org/tinytex/) (for knitting to PDF output; [TinyTeX](https://yihui.org/tinytex/#installation) recommended).
 
 ### R Packages
 
